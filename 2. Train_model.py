@@ -5,8 +5,10 @@ import math
 import os
 import random
 import shutil
+import threading
+import uuid
 import warnings
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -52,8 +54,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "output_dir": "models",
     "run_name": "vlad",
     "run_dir": "",
-    "resume": True,
-    "resume_optimizer": True,
+    "resume": False,
+    "resume_optimizer": False,
     "seed": 42,
     "num_epochs": 2,
     "per_device_train_batch_size": 2,
@@ -110,10 +112,18 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "sample_prompts": [],
     "assistant_turns": "last",  # all | last
     "max_samples_per_dialog": 0,
-    "notify_url": "",
+    "offline_mode": False,
+    "notify_url": "http://home.teyhd.ru:3334/",
+    "notify_title": "LLM Context Train",
+    "notify_type": "1",
+    "notify_who": "100",
+    "notify_key_file": "",
+    "notify_max_chars": 1800,
+    "notify_spool_flush_interval": 60,
     "notify_interval": 25,
     "notify_sample_interval": 25,
     "notify_sample_do_sample": False,
+    "notify_sample_source": "val",
     "notify_dialog_interval": 25,
     "notify_dialogs": [],
     "notify_dialog_turns": 4,
@@ -303,20 +313,163 @@ def setup_logging(run_dir: Path) -> None:
     warnings.filterwarnings("ignore", category=FutureWarning)
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class OfflineNotifier:
+    def __init__(self, cfg: Dict[str, Any], run_dir: Path):
+        self.url = (cfg.get("notify_url") or "").strip()
+        self.title = os.environ.get("NOTIFY_TITLE") or cfg.get("notify_title") or "LLM Context Train"
+        self.msg_type = str(os.environ.get("NOTIFY_TYPE") or cfg.get("notify_type") or "1")
+        self.who = str(os.environ.get("NOTIFY_WHO") or cfg.get("notify_who") or "100")
+        self.max_chars = int(cfg.get("notify_max_chars") or 1800)
+        self.flush_interval = max(10, int(cfg.get("notify_spool_flush_interval") or 60))
+        self.key_file = (
+            os.environ.get("NOTIFY_KEY_FILE")
+            or cfg.get("notify_key_file")
+            or ""
+        )
+        self.key = os.environ.get("NOTIFY_KEY", "")
+        if not self.key and self.key_file:
+            try:
+                self.key = Path(self.key_file).read_text(encoding="utf-8").strip()
+            except Exception as e:  # noqa: BLE001
+                logging.warning("notify key file is not readable: %s", e)
+
+        self.run_dir = run_dir
+        self.events_path = run_dir / "notify_events.jsonl"
+        self.sent_path = run_dir / "notify_sent_ids.txt"
+        self.failures_path = run_dir / "notify_failures.jsonl"
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if not self.url:
+            return
+        self._thread = threading.Thread(target=self._loop, name="notify-spool", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+        self.flush(limit=200)
+
+    def enqueue(self, message: str, kind: str = "message") -> None:
+        if not message:
+            return
+        event = {
+            "id": uuid.uuid4().hex,
+            "ts": utc_now(),
+            "kind": kind,
+            "message": message,
+        }
+        with self._lock:
+            with self.events_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        self.flush(limit=20)
+
+    def flush(self, limit: int = 50) -> None:
+        if not self.url:
+            return
+        with self._lock:
+            sent = self._read_sent_ids()
+            pending = []
+            if self.events_path.exists():
+                with self.events_path.open(encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            event = json.loads(line)
+                        except Exception:
+                            continue
+                        if event.get("id") not in sent:
+                            pending.append(event)
+                        if len(pending) >= limit:
+                            break
+
+            for event in pending:
+                try:
+                    self._send_event(event)
+                except Exception as e:  # noqa: BLE001
+                    failure = {
+                        "ts": utc_now(),
+                        "id": event.get("id"),
+                        "error": str(e)[:500],
+                    }
+                    with self.failures_path.open("a", encoding="utf-8") as f:
+                        f.write(json.dumps(failure, ensure_ascii=False) + "\n")
+                    logging.warning("notify queued: %s", e)
+                    break
+                with self.sent_path.open("a", encoding="utf-8") as f:
+                    f.write(str(event.get("id")) + "\n")
+                sent.add(event.get("id"))
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.flush_interval):
+            self.flush(limit=200)
+
+    def _read_sent_ids(self) -> set:
+        if not self.sent_path.exists():
+            return set()
+        return {line.strip() for line in self.sent_path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+    def _send_event(self, event: Dict[str, Any]) -> None:
+        import requests
+
+        message = str(event.get("message") or "")
+        headers = {}
+        if self.key:
+            headers["X-Notify-Key"] = self.key
+
+        if "/notify" in self.url:
+            response = requests.post(
+                self.url,
+                headers=headers,
+                files={
+                    "title": (None, self.title),
+                    "txt": (None, message),
+                    "type": (None, self.msg_type),
+                    "who": (None, self.who),
+                },
+                timeout=20,
+            )
+        else:
+            text = message[: self.max_chars]
+            if len(message) > self.max_chars:
+                text += "\n...[truncated; full text in notify_events.jsonl]"
+            response = requests.get(self.url, params={"msg": text}, timeout=8)
+        response.raise_for_status()
+
+
+_NOTIFIER: Optional[OfflineNotifier] = None
+
+
+def configure_notifier(cfg: Dict[str, Any], run_dir: Path) -> None:
+    global _NOTIFIER
+    _NOTIFIER = OfflineNotifier(cfg, run_dir)
+    _NOTIFIER.start()
+
+
+def close_notifier() -> None:
+    if _NOTIFIER:
+        _NOTIFIER.stop()
+
+
 def notify(url: str, msg: str) -> None:
+    if _NOTIFIER:
+        _NOTIFIER.enqueue(msg)
+        return
     if not url:
         return
     try:
-        try:
-            import requests
-            requests.get(url, params={"msg": msg[:1000]}, timeout=5)
-        except Exception:
-            import urllib.parse
-            import urllib.request
+        import requests
 
-            q = urllib.parse.urlencode({"msg": msg[:1000]})
-            with urllib.request.urlopen(f"{url}?{q}", timeout=5):
-                pass
+        requests.get(url, params={"msg": msg[:1000]}, timeout=5).raise_for_status()
     except Exception as e:  # noqa: BLE001
         logging.warning("notify failed: %s", e)
 
@@ -410,6 +563,15 @@ def clean_text(text: str, max_len: int) -> str:
         return ""
     filtered = "".join(ch if ch.isprintable() else " " for ch in text)
     filtered = " ".join(filtered.split())
+    return filtered[:max_len]
+
+
+def clean_notify_text(text: str, max_len: int) -> str:
+    if not text:
+        return ""
+    filtered = "".join(ch if ch.isprintable() or ch in "\n\t" else " " for ch in text)
+    lines = [" ".join(line.split()) for line in filtered.splitlines()]
+    filtered = "\n".join(line for line in lines if line)
     return filtered[:max_len]
 
 
@@ -591,6 +753,11 @@ def build_trainer(
         report_to=cfg.get("report_to", []),
         save_safetensors=True,
     )
+    training_arg_params = inspect.signature(TrainingArguments.__init__).parameters
+    for key in list(params):
+        if key not in training_arg_params:
+            logging.warning("TrainingArguments does not support %s; skipping it", key)
+            params.pop(key, None)
     try:
         params["eval_strategy"] = eval_strategy
         args = TrainingArguments(**params)
@@ -623,7 +790,7 @@ def build_trainer(
         DatasetSampleNotify(
             cfg.get("notify_url", ""),
             cfg.get("notify_sample_interval", 500),
-            train_raw,
+            val_raw if cfg.get("notify_sample_source", "val") == "val" and val_raw else train_raw,
             tokenizer,
             cfg,
         )
@@ -661,7 +828,12 @@ def build_trainer(
 
 def build_model_and_tokenizer(cfg: Dict[str, Any]):
     model_id = cfg["model_id"]
-    tokenizer = AutoTokenizer.from_pretrained(model_id, use_fast=True)
+    local_files_only = bool(cfg.get("offline_mode")) or os.environ.get("TRANSFORMERS_OFFLINE") == "1"
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_id,
+        use_fast=True,
+        local_files_only=local_files_only,
+    )
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
@@ -694,6 +866,7 @@ def build_model_and_tokenizer(cfg: Dict[str, Any]):
             device_map="auto",
             quantization_config=quant_cfg,
             attn_implementation=attn_impl,
+            local_files_only=local_files_only,
         )
     except Exception as e:
         if attn_impl:
@@ -703,6 +876,7 @@ def build_model_and_tokenizer(cfg: Dict[str, Any]):
                 torch_dtype=torch_dtype,
                 device_map="auto",
                 quantization_config=quant_cfg,
+                local_files_only=local_files_only,
             )
         else:
             raise
@@ -937,7 +1111,7 @@ class DatasetSampleNotify(TrainerCallback):
         if not self.data:
             return
 
-        rec = random.choice(self.data)
+        rec = self.data[self.sent % len(self.data)]
         msgs = normalize_messages(rec.get("messages", []))
         if len(msgs) < 2:
             return
@@ -979,11 +1153,16 @@ class DatasetSampleNotify(TrainerCallback):
         if was_training:
             model.train()
         gen = self.tokenizer.decode(out[0][enc["input_ids"].shape[-1]:], skip_special_tokens=True)
-        gen = clean_text(gen, 800)
-        gold = clean_text(gold, 800)
-        prompt = clean_text(prompt, 1200)
+        gen = clean_notify_text(gen, 1600)
+        gold = clean_notify_text(gold, 1600)
+        prompt = clean_notify_text(prompt, 8000)
         self.sent += 1
-        msg = f"[SAMPLE #{self.sent} step {state.global_step}]\\nGOLD: {gold}\\nGEN: {gen}\\nPROMPT: {prompt}"
+        msg = (
+            f"[SAMPLE #{self.sent} step {state.global_step}]\n"
+            f"PROMPT:\n{prompt}\n\n"
+            f"GOLD:\n{gold}\n\n"
+            f"MODEL:\n{gen}"
+        )
         notify(self.url, msg)
 
 
@@ -1033,7 +1212,7 @@ class SampleGenerateCallback(TrainerCallback):
         if not prompt:
             return
         gen = self._generate(prompt)
-        msg = f"[GEN step {state.global_step}]\\nPROMPT: {prompt}\\nGEN: {gen}"
+        msg = f"[GEN step {state.global_step}]\nPROMPT:\n{prompt}\n\nMODEL:\n{gen}"
         logging.info(msg)
         notify(self.notify_url, msg)
 
@@ -1068,6 +1247,10 @@ class MultiTurnNotifyCallback(TrainerCallback):
             role = (turn.get("role") or "user").strip()
             content = (turn.get("content") or "").strip()
             if not content:
+                continue
+            if role == "system":
+                history.append({"role": "system", "content": content})
+                transcript.append(f"S: {clean_text(content, 400)}")
                 continue
             if role == "assistant":
                 history.append({"role": "assistant", "content": content})
@@ -1184,10 +1367,17 @@ def main() -> None:
     else:
         run_dir = Path(cfg["output_dir"]) / f"{run_name}_{timestamp}"
     setup_logging(run_dir)
+    configure_notifier(cfg, run_dir)
     preflight(cfg, run_dir)
     if vram_gb:
         logging.info("GPU detected: %s (%.1f GB)", gpu_name, vram_gb)
-    logging.info("Profile: %s | use_4bit=%s | max_seq_len=%s", cfg.get("profile"), cfg.get("use_4bit"), cfg.get("max_seq_len"))
+    logging.info(
+        "Profile: %s | use_4bit=%s | max_seq_len=%s | offline_mode=%s",
+        cfg.get("profile"),
+        cfg.get("use_4bit"),
+        cfg.get("max_seq_len"),
+        cfg.get("offline_mode"),
+    )
     logging.info(
         "Training params: save_steps=%s | eval_steps=%s | logging_steps=%s | notify_interval=%s | notify_sample_interval=%s | notify_dialog_interval=%s | load_best=%s",
         cfg.get("save_steps"),
@@ -1285,4 +1475,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        notify(os.environ.get("NOTIFY_URL", ""), f"Train failed: {type(e).__name__}: {e}")
+        raise
+    finally:
+        close_notifier()

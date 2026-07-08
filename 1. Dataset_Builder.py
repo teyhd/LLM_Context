@@ -25,8 +25,10 @@ STRIDE_MESSAGES = 4
 # ========================
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "source_mode": "per_chat_files",  # per_chat_files | telegram_full_export
     "input_dir": "data/input",
     "input_glob": "*.json",
+    "input_file": "",
     "output_dir": "data/output",
     "train_file": "train.jsonl",
     "val_file": "val.jsonl",
@@ -35,12 +37,15 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "excluded_file": "excluded.jsonl",
     "log_file": "build_dataset.log",
     "prompt_config": "config/prompt_config.json",
-    "system_prompt": (
-        "Ты Влад. Ты дружелюбный и лаконичный парень.\n"
-        "Главный фокус — переписка: отвечай по делу, без лишней воды."
-    ),
+    "system_prompt": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды.",
     "assistant_names": ["Vs"],
     "assistant_ids": ["user304622290"],
+    "include_chat_types": [],
+    "exclude_chat_names": [],
+    "exclude_chat_ids": [],
+    "max_dialogs": 0,
+    "max_records": 0,
+    "sample_preview_size": 0,
     "time_gap_hours": 2.0,
     "merge_same_role_minutes": 10,
     "reply_max_hours": 24.0,
@@ -65,17 +70,25 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "хорошо",
         "ясно",
     ],
-    "keep_forwarded": False,
+    "keep_forwarded": True,
     "keep_media_as_tokens": False,
     "media_token": "<MEDIA>",
+    "drop_emoji_only": True,
+    "drop_command_messages": True,
+    "max_urls_per_message": 2,
+    "drop_text_regexes": [
+        r"^Forwarded from Telegram export",
+        r"^User:\s*.*Assistant:",
+        r"^Напиши от лица AI assistant",
+    ],
     "use_user_name_template": True,
-    "user_instruction_template": "Имя собеседника: {who}. Напиши ответ на сообщение: {text}",
+    "user_instruction_template": "Собеседник: {who}\nСообщение: {text}\nОтветь как Влад:",
     "pii_policy": "keep",  # keep | drop
     "cleaning": {
-        "strip_urls": True,
-        "strip_emails": True,
-        "strip_phones": True,
-        "strip_long_tokens": True,
+        "strip_urls": False,
+        "strip_emails": False,
+        "strip_phones": False,
+        "strip_long_tokens": False,
         "strip_extra_whitespace": True,
     },
     "dedup": {
@@ -168,6 +181,68 @@ def read_json(path: Path) -> Dict[str, Any]:
     raise ValueError(f"Failed to decode JSON: {path}")
 
 
+def iter_dialogs(cfg: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
+    source_mode = cfg.get("source_mode", "per_chat_files")
+    if source_mode == "telegram_full_export":
+        input_file = cfg.get("input_file")
+        if not input_file:
+            raise ValueError("input_file is required for source_mode=telegram_full_export")
+        path = Path(input_file)
+        data = read_json(path)
+        chats = (data.get("chats") or {}).get("list") or []
+        for chat in chats:
+            chat_id = chat.get("id")
+            name = chat.get("name") or str(chat_id or "unknown")
+            yield {
+                "dialog_id": f"telegram:{chat_id or name}",
+                "source_file": path.name,
+                "source_path": str(path),
+                "name": name,
+                "chat_id": chat_id,
+                "chat_type": chat.get("type") or "",
+                "messages": chat.get("messages") or [],
+            }
+        return
+
+    if source_mode != "per_chat_files":
+        raise ValueError(f"Unsupported source_mode: {source_mode}")
+
+    input_dir = Path(cfg["input_dir"])
+    pattern = cfg["input_glob"]
+    for path in sorted(input_dir.glob(pattern)):
+        data = read_json(path)
+        name = data.get("name") or path.stem
+        yield {
+            "dialog_id": f"file:{path.stem}",
+            "source_file": path.name,
+            "source_path": str(path),
+            "name": name,
+            "chat_id": data.get("id"),
+            "chat_type": data.get("type") or "per_chat_file",
+            "messages": data.get("messages") or [],
+        }
+
+
+def dialog_skip_reason(dialog: Dict[str, Any], cfg: Dict[str, Any]) -> Optional[str]:
+    include_types = set(cfg.get("include_chat_types") or [])
+    if include_types and dialog.get("chat_type") not in include_types:
+        return "excluded_chat_type"
+
+    exclude_names = set(cfg.get("exclude_chat_names") or [])
+    if dialog.get("name") in exclude_names:
+        return "excluded_chat_name"
+
+    exclude_ids = {str(x) for x in (cfg.get("exclude_chat_ids") or [])}
+    chat_id = dialog.get("chat_id")
+    if chat_id is not None and str(chat_id) in exclude_ids:
+        return "excluded_chat_id"
+
+    if not dialog.get("messages"):
+        return "empty_dialog"
+
+    return None
+
+
 def parse_datetime(msg: Dict[str, Any]) -> Optional[datetime]:
     if msg.get("date_unixtime"):
         try:
@@ -229,6 +304,31 @@ def clean_text(text: str, cfg: Dict[str, Any]) -> Tuple[str, List[str]]:
         t = re.sub(r"[ \t]+", " ", t)
         t = re.sub(r"\n{3,}", "\n\n", t)
     return t.strip(), flags
+
+
+def reject_text_reason(text: str, cfg: Dict[str, Any]) -> Optional[str]:
+    t = text.strip()
+    if not t:
+        return "empty_text"
+
+    if cfg.get("drop_emoji_only", True) and not re.search(r"[A-Za-zА-Яа-я0-9]", t):
+        return "emoji_or_symbol_only"
+
+    if cfg.get("drop_command_messages", True) and re.match(r"^/[A-Za-z0-9_]+(?:@\w+)?(?:\s|$)", t):
+        return "bot_command"
+
+    max_urls = cfg.get("max_urls_per_message")
+    if max_urls is not None and len(URL_RE.findall(t)) > int(max_urls):
+        return "too_many_urls"
+
+    for pattern in cfg.get("drop_text_regexes") or []:
+        try:
+            if re.search(pattern, t, flags=re.IGNORECASE):
+                return "drop_text_regex"
+        except re.error:
+            continue
+
+    return None
 
 
 def estimate_tokens(text: str) -> int:
@@ -394,6 +494,9 @@ def parse_message(
     cleaned, flags = clean_text(raw_text, cfg)
     if not cleaned:
         return None, "empty_after_clean", flags
+    reject_reason = reject_text_reason(cleaned, cfg)
+    if reject_reason:
+        return None, reject_reason, flags
     if should_drop_pii(flags, cfg):
         return None, "pii_drop", flags
 
@@ -552,7 +655,7 @@ def apply_user_name_template(
             continue
         who = m.get("from") or default_name
         content = m["content"]
-        if "Имя собеседника:" in content:
+        if "Имя собеседника:" in content or "Собеседник:" in content:
             continue
         m["content"] = template.format(who=who, text=content)
 
@@ -829,6 +932,13 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     stats = {
+        "source_mode": cfg.get("source_mode", "per_chat_files"),
+        "dialogs_total": 0,
+        "dialogs_included": 0,
+        "dialogs_skipped": 0,
+        "chat_types_seen": Counter(),
+        "chat_types_included": Counter(),
+        "dialog_skip_reasons": Counter(),
         "messages_total": 0,
         "messages_kept": 0,
         "messages_dropped": 0,
@@ -856,14 +966,32 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
     records: List[Dict[str, Any]] = []
     excluded_rows: List[Dict[str, Any]] = []
 
-    input_dir = Path(cfg["input_dir"])
-    pattern = cfg["input_glob"]
-    files = sorted(input_dir.glob(pattern))
-    logging.info("Found %d input files (pattern %s)", len(files), input_dir / pattern)
+    max_dialogs = int(cfg.get("max_dialogs") or 0)
+    max_records = int(cfg.get("max_records") or 0)
+    stop_build = False
 
-    for path in files:
-        data = read_json(path)
-        name = data.get("name") or path.stem
+    logging.info("Source mode: %s", cfg.get("source_mode", "per_chat_files"))
+
+    for dialog in iter_dialogs(cfg):
+        stats["dialogs_total"] += 1
+        chat_type = dialog.get("chat_type") or ""
+        stats["chat_types_seen"][chat_type] += 1
+
+        skip = dialog_skip_reason(dialog, cfg)
+        if skip:
+            stats["dialogs_skipped"] += 1
+            stats["dialog_skip_reasons"][skip] += 1
+            continue
+
+        if max_dialogs and stats["dialogs_included"] >= max_dialogs:
+            stats["dialog_skip_reasons"]["max_dialogs_reached"] += 1
+            break
+
+        stats["dialogs_included"] += 1
+        stats["chat_types_included"][chat_type] += 1
+
+        name = dialog["name"]
+        source_file = dialog["source_file"]
         pstats = stats["per_person"].setdefault(
             name,
             {
@@ -880,7 +1008,7 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
         )
 
         prepared: List[Dict[str, Any]] = []
-        for msg in data.get("messages", []):
+        for msg in dialog.get("messages", []):
             stats["messages_total"] += 1
             pstats["messages_total"] += 1
             parsed, reason, flags = parse_message(msg, cfg)
@@ -891,7 +1019,10 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 if len(stats["examples_excluded"]) < 50:
                     stats["examples_excluded"].append(
                         {
-                            "file": path.name,
+                            "file": source_file,
+                            "chat_id": dialog.get("chat_id"),
+                            "chat_type": chat_type,
+                            "participant": name,
                             "id": msg.get("id"),
                             "from": msg.get("from"),
                             "reason": reason,
@@ -901,7 +1032,10 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
                     )
                 excluded_rows.append(
                     {
-                        "file": path.name,
+                        "file": source_file,
+                        "chat_id": dialog.get("chat_id"),
+                        "chat_type": chat_type,
+                        "participant": name,
                         "id": msg.get("id"),
                         "from": msg.get("from"),
                         "reason": reason,
@@ -917,9 +1051,10 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
         blocks = split_into_blocks(prepared, cfg)
         logging.info(
-            "Processed %s (%s): %d messages -> %d blocks",
-            path.name,
+            "Processed %s (%s, %s): %d messages -> %d blocks",
+            source_file,
             name,
+            chat_type,
             len(prepared),
             len(blocks),
         )
@@ -939,7 +1074,10 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 stats["reasons"][reason] += 1
                 excluded_rows.append(
                     {
-                        "file": path.name,
+                        "file": source_file,
+                        "chat_id": dialog.get("chat_id"),
+                        "chat_type": chat_type,
+                        "participant": name,
                         "reason": reason,
                         "block_preview": [
                             {"role": m["role"], "content": m["content"][:200]}
@@ -981,8 +1119,12 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 record = {
                     "messages": sample_msgs,
                     "meta": {
-                        "dialog_id": f"{path.stem}:{compact[0].get('id')}",
-                        "source_file": path.name,
+                        "dialog_id": dialog["dialog_id"],
+                        "block_id": f"{dialog['dialog_id']}:{compact[0].get('id')}",
+                        "source_file": source_file,
+                        "source_path": dialog.get("source_path"),
+                        "chat_id": dialog.get("chat_id"),
+                        "chat_type": chat_type,
                         "participant": name,
                         "sample_type": sample_type,
                         "sample_index": s_idx,
@@ -993,6 +1135,17 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
                 records.append(record)
                 stats["samples_kept"] += 1
                 pstats["samples_kept"] += 1
+
+                if max_records and len(records) >= max_records:
+                    stop_build = True
+                    break
+
+            if stop_build:
+                break
+
+        if stop_build:
+            stats["dialog_skip_reasons"]["max_records_reached"] += 1
+            break
 
     logging.info("Collected %d samples before dedup", len(records))
     records = deduplicate(records, cfg, stats)
@@ -1018,7 +1171,9 @@ def build_dataset(cfg: Dict[str, Any]) -> Dict[str, Any]:
     write_jsonl(output_dir / cfg["val_file"], val)
     write_jsonl(output_dir / cfg["excluded_file"], excluded_rows)
 
-    sample_n = int(cfg.get("dry_run") or 0)
+    sample_n = int(cfg.get("sample_preview_size") or 0)
+    if int(cfg.get("dry_run") or 0) > 0:
+        sample_n = max(sample_n, int(cfg.get("dry_run") or 0))
     if sample_n > 0:
         sample_n = min(sample_n, len(records))
         sample = random.sample(records, sample_n) if sample_n else []
@@ -1056,6 +1211,8 @@ def main() -> None:
     cfg = load_config(args.config)
     if args.dry_run is not None:
         cfg["dry_run"] = args.dry_run
+    if int(cfg.get("dry_run") or 0) > 0 and not int(cfg.get("max_records") or 0):
+        cfg["max_records"] = int(cfg["dry_run"])
 
     random.seed(int(cfg["split"].get("seed", 42)))
     setup_logging(Path(cfg["output_dir"]), cfg["log_file"])

@@ -1,0 +1,98 @@
+{
+  "source_mode": "telegram_full_export",
+  "input_file": "data/all/DataExport_2026-06-27/result.json",
+  "output_dir": "data/output_saiga_quality_20260708_oldsys_who_template",
+  "train_file": "train.jsonl",
+  "val_file": "val.jsonl",
+  "report_file": "report.json",
+  "samples_file": "samples_preview.jsonl",
+  "excluded_file": "excluded.jsonl",
+  "log_file": "build_dataset.log",
+  "prompt_config": "config/prompt_config.json",
+  "system_prompt": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды.",
+  "assistant_names": [
+    "Vs"
+  ],
+  "assistant_ids": [
+    "user304622290"
+  ],
+  "include_chat_types": [
+    "personal_chat"
+  ],
+  "exclude_chat_names": [
+    "Telegram"
+  ],
+  "exclude_chat_ids": [
+    777000
+  ],
+  "max_dialogs": 0,
+  "max_records": 0,
+  "sample_preview_size": 200,
+  "time_gap_hours": 2.0,
+  "merge_same_role_minutes": 10,
+  "reply_max_hours": 24.0,
+  "reply_max_messages": 200,
+  "min_messages_in_block": 2,
+  "max_messages_in_block": 60,
+  "max_message_chars": 1500,
+  "max_block_chars": 9000,
+  "min_assistant_chars": 5,
+  "keep_short_assistants": true,
+  "short_assistant_keep_prob": 0.15,
+  "short_phrases": [
+    "ок",
+    "ok",
+    "да",
+    "угу",
+    "ага",
+    "понял",
+    "принял",
+    "нет",
+    "спасибо",
+    "хорошо",
+    "ясно"
+  ],
+  "keep_forwarded": false,
+  "keep_media_as_tokens": false,
+  "media_token": "<MEDIA>",
+  "drop_emoji_only": true,
+  "drop_command_messages": true,
+  "max_urls_per_message": 2,
+  "drop_text_regexes": [
+    "^Forwarded from Telegram export",
+    "^User:\\s*.*Assistant:",
+    "^Напиши от лица AI assistant",
+    "(?s)^(?:🎙|SRV:|GOOGLE:).*\\b(?:PROMPT|GEN|GOLD|MODEL)\\b",
+    "(?s)^PROMPT\\s*:",
+    "(?s)^GOLD\\s*:",
+    "(?s)^GEN\\s*:",
+    "(?s)^MODEL\\s*:"
+  ],
+  "use_user_name_template": true,
+  "user_instruction_template": "Собеседник: {who}\nСообщение: {text}\nОтветь как Влад:",
+  "pii_policy": "keep",
+  "cleaning": {
+    "strip_urls": false,
+    "strip_emails": false,
+    "strip_phones": false,
+    "strip_long_tokens": false,
+    "strip_extra_whitespace": true
+  },
+  "dedup": {
+    "enabled": true,
+    "simhash_bits": 64,
+    "simhash_distance": 2,
+    "bucket_bits": 12,
+    "min_tokens": 8
+  },
+  "max_context_tokens": 2048,
+  "max_turn_messages": 24,
+  "stride_tokens": 0,
+  "stride_messages": 0,
+  "split": {
+    "val_ratio": 0.05,
+    "seed": 42,
+    "by_dialog": true
+  },
+  "dry_run": 0
+}

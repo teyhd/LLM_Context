@@ -1,0 +1,197 @@
+{
+  "profile": "custom_saiga_quality",
+  "model_id": "IlyaGusev/saiga_yandexgpt_8b",
+  "data_dir": "data/output_saiga_quality_20260708_oldsys_who_template",
+  "train_file": "train.jsonl",
+  "val_file": "val.jsonl",
+  "output_dir": "models",
+  "run_name": "vlad_saiga_yandexgpt_oldsys_who_template_r32",
+  "run_dir": "models/vlad_saiga_yandexgpt_oldsys_who_template_r32_20260708_2ep",
+  "resume": false,
+  "resume_optimizer": false,
+  "seed": 42,
+  "num_epochs": 2,
+  "per_device_train_batch_size": 1,
+  "per_device_eval_batch_size": 1,
+  "gradient_accumulation_steps": 16,
+  "learning_rate": 0.0001,
+  "warmup_ratio": 0.05,
+  "weight_decay": 0.01,
+  "max_seq_len": 2048,
+  "max_answer_tokens": 512,
+  "max_grad_norm": 1.0,
+  "use_fp16": true,
+  "use_bf16": "auto",
+  "gradient_checkpointing": true,
+  "use_4bit": false,
+  "auto_qlora": false,
+  "vram_gb_threshold": 28,
+  "use_flash_attn": "auto",
+  "pack_samples": false,
+  "auto_oom_recovery": true,
+  "oom_retries": 1,
+  "bnb_4bit_quant_type": "nf4",
+  "bnb_4bit_use_double_quant": true,
+  "bnb_4bit_compute_dtype": "float16",
+  "lora_r": 32,
+  "lora_alpha": 64,
+  "lora_dropout": 0.05,
+  "lora_target_modules": [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj"
+  ],
+  "save_steps": 500,
+  "eval_steps": 500,
+  "save_total_limit": 4,
+  "logging_steps": 25,
+  "early_stopping_patience": 12,
+  "report_to": [],
+  "optim": "paged_adamw_8bit",
+  "group_by_length": true,
+  "generate_interval": 0,
+  "max_gen_tokens": 128,
+  "temperature": 0.55,
+  "top_p": 0.88,
+  "repetition_penalty": 1.1,
+  "no_repeat_ngram_size": 3,
+  "sample_prompts": [],
+  "assistant_turns": "last",
+  "max_samples_per_dialog": 0,
+  "notify_url": "",
+  "notify_interval": 50,
+  "notify_sample_interval": 250,
+  "notify_sample_do_sample": false,
+  "notify_dialog_interval": 500,
+  "notify_dialogs": [
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Привет, как дела?\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Я сегодня какая-то уставшая, но не хочу ныть.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Скажи что-нибудь живое, будто мы давно переписываемся.\nОтветь как Влад:"
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Я завтра встречаюсь с Леной в 19:00, переживаю, что опять буду молчать.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Боюсь, что буду молчать и всё испорчу.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Напомни, с кем и во сколько, и дай один простой совет.\nОтветь как Влад:"
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Я купила абонемент в зал и уже третий день героически смотрю на него с дивана.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Поддержи меня, но не душни.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Окей, уговорил. Что сделать сегодня минимально?\nОтветь как Влад:"
+      }
+    ]
+  ],
+  "notify_dialog_turns": 4,
+  "save_merged": false,
+  "sanity_dialogs": [
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Привет, как дела?\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Я сегодня какая-то уставшая, но не хочу ныть.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Алиса Юрьевна\nСообщение: Скажи что-нибудь живое, будто мы давно переписываемся.\nОтветь как Влад:"
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Я завтра встречаюсь с Леной в 19:00, переживаю, что опять буду молчать.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Боюсь, что буду молчать и всё испорчу.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Дияна\nСообщение: Напомни, с кем и во сколько, и дай один простой совет.\nОтветь как Влад:"
+      }
+    ],
+    [
+      {
+        "role": "system",
+        "content": "Ты Влад. Ты дружелюбный и лаконичный парень.\nГлавный фокус — переписка: отвечай по делу, без лишней воды."
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Я купила абонемент в зал и уже третий день героически смотрю на него с дивана.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Поддержи меня, но не душни.\nОтветь как Влад:"
+      },
+      {
+        "role": "user",
+        "content": "Собеседник: Полина\nСообщение: Окей, уговорил. Что сделать сегодня минимально?\nОтветь как Влад:"
+      }
+    ]
+  ],
+  "alert_loss_spike_ratio": 1.5,
+  "alert_grad_norm": 10,
+  "load_best_model_at_end": true,
+  "metric_for_best_model": "eval_loss",
+  "greater_is_better": false,
+  "offline_mode": true,
+  "notify_title": "LLM Context Train",
+  "notify_type": "1",
+  "notify_who": "100",
+  "notify_key_file": "",
+  "notify_max_chars": 12000,
+  "notify_spool_flush_interval": 60,
+  "notify_sample_source": "val"
+}

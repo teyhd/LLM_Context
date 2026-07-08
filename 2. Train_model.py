@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+import re
 import shutil
 import threading
 import uuid
@@ -427,16 +428,23 @@ class OfflineNotifier:
             headers["X-Notify-Key"] = self.key
 
         if "/notify" in self.url:
+            inline_limit = min(max(self.max_chars, 1000), 3500)
+            text = message
+            files = {
+                "title": (None, self.title),
+                "txt": (None, text),
+                "type": (None, self.msg_type),
+                "who": (None, self.who),
+            }
+            if len(message) > inline_limit:
+                text = message[:inline_limit] + "\n...[full training event attached as TXT]"
+                files["txt"] = (None, text)
+                files["file"] = ("llm-context-training-event.txt", message, "text/plain; charset=utf-8")
             response = requests.post(
                 self.url,
                 headers=headers,
-                files={
-                    "title": (None, self.title),
-                    "txt": (None, message),
-                    "type": (None, self.msg_type),
-                    "who": (None, self.who),
-                },
-                timeout=20,
+                files=files,
+                timeout=30,
             )
         else:
             text = message[: self.max_chars]
@@ -1094,11 +1102,41 @@ class DatasetSampleNotify(TrainerCallback):
     def __init__(self, url: str, interval: int, data: List[Dict[str, Any]], tokenizer, cfg: Dict[str, Any]):
         self.url = url
         self.interval = max(1, int(interval or 0))
-        self.data = data
         self.tokenizer = tokenizer
         self.cfg = cfg
+        self.data = self._filter_monitor_samples(data)
+        if data and len(self.data) != len(data):
+            logging.info("Monitor sample filter: %d/%d records kept", len(self.data), len(data))
         self.model = None
         self.sent = 0
+
+    def _filter_monitor_samples(self, data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not data:
+            return data
+        reject_text = re.compile(
+            r"(?i)(анкета|инн|паспорт|адрес по прописке|prompt|gold|gen|model|password|пароль|api[_ -]?key|token|secret|<media>|https?://|www\.)"
+        )
+        email_re = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", re.IGNORECASE)
+        phone_re = re.compile(r"(?<!\d)(?:\+?\d[\d\s\-\(\)]{7,}\d)")
+        long_digits_re = re.compile(r"\b\d{10,}\b")
+        kept: List[Dict[str, Any]] = []
+        for rec in data:
+            msgs = normalize_messages(rec.get("messages", []))
+            if len(msgs) < 2 or len(msgs) > 12:
+                continue
+            targets = list(iter_targets(msgs, "last"))
+            if not targets:
+                continue
+            ctx, gold = targets[-1]
+            ctx = normalize_messages(ctx)
+            last_user = next((m.get("content", "") for m in reversed(ctx) if m.get("role") == "user"), "")
+            joined = "\n".join(m.get("content", "") for m in ctx) + "\n" + gold
+            if len(last_user) > 450 or len(gold) > 500 or len(joined) > 2500:
+                continue
+            if reject_text.search(joined) or email_re.search(joined) or phone_re.search(joined) or long_digits_re.search(joined):
+                continue
+            kept.append(rec)
+        return kept or data
 
     def on_train_begin(self, args, state, control, **kwargs):
         self.model = kwargs.get("model", None)

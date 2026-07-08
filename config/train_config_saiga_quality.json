@@ -6,9 +6,9 @@
   "val_file": "val.jsonl",
   "output_dir": "models",
   "run_name": "vlad_saiga_yandexgpt_oldsys_who_template_r32",
-  "run_dir": "models/vlad_saiga_yandexgpt_oldsys_who_template_r32_20260708_2ep",
-  "resume": false,
-  "resume_optimizer": false,
+  "run_dir": "models/vlad_saiga_yandexgpt_oldsys_who_template_r32_20260708_2ep_rerun_best_practices",
+  "resume": true,
+  "resume_optimizer": true,
   "seed": 42,
   "num_epochs": 2,
   "per_device_train_batch_size": 1,
@@ -191,7 +191,7 @@
   "notify_type": "1",
   "notify_who": "100",
   "notify_key_file": "",
-  "notify_max_chars": 12000,
+  "notify_max_chars": 3500,
   "notify_spool_flush_interval": 60,
   "notify_sample_source": "val"
 }

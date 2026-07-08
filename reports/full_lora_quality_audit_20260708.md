@@ -98,3 +98,9 @@ GPU сейчас: `Tesla P40, 20472, 23040, 100, 77, 216.54`.
 - https://huggingface.co/docs/peft/en/package_reference/lora
 - https://huggingface.co/IlyaGusev/saiga_yandexgpt_8b
 - https://developer.nvidia.com/cuda/gpus
+
+## 10. Monitoring hardening after clean start
+- Analytics fixed: trend is not reported until at least 20 train-loss points, so early warmup noise does not produce false `loss rising`.
+- Watchdog fixed: it reads `metrics.csv` before step 50 notify events and checks progress-file freshness. If metrics/train.log/notify events are stale for more than 5400 seconds while process is running, it sends an alert instead of reporting false OK.
+- Watchdog restart path keeps `RESTORE_ALL_SERVICES=0`, so GPU services stay off during training recovery.
+- Dry-run verified: `PRINT_ONLY=1 /usr/local/bin/llm-context-train-analytics.sh` and `PRINT_ONLY=1 /usr/local/bin/llm-context-train-watchdog.sh`.

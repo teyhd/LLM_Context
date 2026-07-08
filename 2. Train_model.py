@@ -240,6 +240,20 @@ def detect_flash_attn() -> bool:
         return False
 
 
+def native_bf16_supported() -> bool:
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        return False
+    major, _minor = torch.cuda.get_device_capability(0)
+    return major >= 8
+
+
+def resolve_bf16(cfg: Dict[str, Any]) -> bool:
+    use_bf16 = cfg["use_bf16"]
+    if use_bf16 == "auto":
+        return native_bf16_supported()
+    return bool(use_bf16)
+
+
 def choose_lora_targets(cfg: Dict[str, Any], train_size: int) -> List[str]:
     attn_modules = ["q_proj", "k_proj", "v_proj", "o_proj"]
     full_modules = attn_modules + ["gate_proj", "up_proj", "down_proj"]
@@ -700,9 +714,7 @@ def build_trainer(
     updates = math.ceil(len(train_ds) / cfg["per_device_train_batch_size"] / cfg["gradient_accumulation_steps"]) * cfg["num_epochs"] if len(train_ds) > 0 else 0
     warmup_steps = max(10, int(updates * cfg["warmup_ratio"])) if updates > 0 else 0
 
-    use_bf16 = cfg["use_bf16"]
-    if use_bf16 == "auto":
-        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = resolve_bf16(cfg)
 
     optim = cfg.get("optim", "auto")
     if optim == "auto":
@@ -756,12 +768,21 @@ def build_trainer(
         load_best_model_at_end=load_best,
         metric_for_best_model=cfg.get("metric_for_best_model", "eval_loss") if load_best else None,
         greater_is_better=cfg.get("greater_is_better", False) if load_best else None,
-        group_by_length=cfg.get("group_by_length", True),
         optim=optim,
         report_to=cfg.get("report_to", []),
-        save_safetensors=True,
     )
     training_arg_params = inspect.signature(TrainingArguments.__init__).parameters
+    optional_params = {
+        "group_by_length": cfg.get("group_by_length", True),
+        "save_safetensors": True,
+    }
+    if cfg.get("max_steps") is not None:
+        optional_params["max_steps"] = int(cfg["max_steps"])
+    for key, value in optional_params.items():
+        if key in training_arg_params:
+            params[key] = value
+        else:
+            logging.info("TrainingArguments does not support %s; skipping it", key)
     for key in list(params):
         if key not in training_arg_params:
             logging.warning("TrainingArguments does not support %s; skipping it", key)
@@ -846,12 +867,11 @@ def build_model_and_tokenizer(cfg: Dict[str, Any]):
         tokenizer.pad_token = tokenizer.eos_token
     tokenizer.padding_side = "right"
 
-    use_bf16 = cfg["use_bf16"]
-    if use_bf16 == "auto":
-        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+    use_bf16 = resolve_bf16(cfg)
     use_fp16 = cfg.get("use_fp16", True)
 
     torch_dtype = torch.bfloat16 if use_bf16 else (torch.float16 if use_fp16 else torch.float32)
+    logging.info("Precision resolved: bf16=%s | fp16=%s | torch_dtype=%s", use_bf16, use_fp16 and not use_bf16, torch_dtype)
 
     quant_cfg = None
     if cfg.get("use_4bit"):
@@ -867,25 +887,22 @@ def build_model_and_tokenizer(cfg: Dict[str, Any]):
     if cfg.get("use_flash_attn") in {True, "auto"} and detect_flash_attn():
         attn_impl = "flash_attention_2"
 
+    model_kwargs = {
+        "dtype": torch_dtype,
+        "device_map": "auto",
+        "quantization_config": quant_cfg,
+        "local_files_only": local_files_only,
+    }
+    if attn_impl:
+        model_kwargs["attn_implementation"] = attn_impl
+
     try:
-        model = AutoModelForCausalLM.from_pretrained(
-            model_id,
-            torch_dtype=torch_dtype,
-            device_map="auto",
-            quantization_config=quant_cfg,
-            attn_implementation=attn_impl,
-            local_files_only=local_files_only,
-        )
+        model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
     except Exception as e:
         if attn_impl:
             logging.warning("flash-attn init failed (%s). Falling back to default attention.", e)
-            model = AutoModelForCausalLM.from_pretrained(
-                model_id,
-                torch_dtype=torch_dtype,
-                device_map="auto",
-                quantization_config=quant_cfg,
-                local_files_only=local_files_only,
-            )
+            model_kwargs.pop("attn_implementation", None)
+            model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
         else:
             raise
     model.config.use_cache = False

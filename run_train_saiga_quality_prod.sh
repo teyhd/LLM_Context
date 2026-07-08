@@ -19,7 +19,7 @@ SERVICES=(
   tts-v3-space-api.service
 )
 MON_PID=""
-RESTORE_ALL_SERVICES="${RESTORE_ALL_SERVICES:-1}"
+RESTORE_ALL_SERVICES="${RESTORE_ALL_SERVICES:-0}"
 
 exec > >(tee -a "$LAUNCH_REPORT") 2>&1
 
@@ -37,7 +37,7 @@ restore_services() {
     for svc in "${SERVICES[@]}"; do
       systemctl start "$svc" || true
     done
-  elif [[ -f "$SERVICE_STATE" ]]; then
+  elif [[ "$RESTORE_ALL_SERVICES" == "active" && -f "$SERVICE_STATE" ]]; then
     while read -r svc state; do
       [[ -z "${svc:-}" ]] && continue
       if [[ "$state" == "active" ]]; then
@@ -69,6 +69,7 @@ echo "save_steps=$(jq -r .save_steps config/train_config_saiga_quality.json)"
 echo "eval_steps=$(jq -r .eval_steps config/train_config_saiga_quality.json)"
 echo "notify_sample_interval=$(jq -r .notify_sample_interval config/train_config_saiga_quality.json)"
 echo "notify_dialog_interval=$(jq -r .notify_dialog_interval config/train_config_saiga_quality.json)"
+echo "restore_all_services=${RESTORE_ALL_SERVICES}"
 
 for svc in "${SERVICES[@]}"; do
   echo "$svc $(systemctl is-active "$svc" || true)" >> "$SERVICE_STATE"

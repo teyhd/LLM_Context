@@ -3,8 +3,10 @@
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import stat
 import tempfile
 from collections import defaultdict
 from pathlib import Path
@@ -19,6 +21,8 @@ STATE = (
     "scheduler.pt",
     "rng_state.pth",
 )
+CHECKPOINT_EXTRAS = {"README.md", "training_args.bin"}
+RESUME_PINS = ("resume_sha256", "resume_best_sha256")
 MARKER = re.compile(
     r"<media>|<\|(?:start_header_id|end_header_id|eot_id|begin_of_text|end_of_text)\|>|</?s>", re.I
 )
@@ -39,12 +43,23 @@ def read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
 
 
+def sync_path(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def write_json(path, data):
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("x", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, allow_nan=False, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
     tmp.replace(path)
+    sync_path(path.parent)
 
 
 def prompt_and_ids(tok, history, limit, answer=None, answer_limit=None, counts=None):
@@ -219,23 +234,76 @@ def warmup(cfg, size):
     return steps, int(n)
 
 
+def _checkpoint_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError as err:
+        raise ValueError(f"missing checkpoint file: {path.name}") from err
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_size
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError(f"unsafe or empty checkpoint file: {path.name}")
+    return path
+
+
+def _checkpoint_json(path):
+    raw = _checkpoint_file(path).read_bytes()
+    value = json.loads(raw, object_pairs_hook=unique)
+    if not isinstance(value, dict):
+        raise ValueError(f"invalid checkpoint metadata: {path.name}")
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def _checkpoint_path(path, *, canonical=False):
+    path = Path(path).absolute()
+    resolved = path.resolve()
+    if path.is_symlink() or (canonical and resolved != path) or not path.is_dir():
+        raise ValueError("missing or redirected checkpoint directory")
+    info = path.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise ValueError("checkpoint directory is not owned and protected")
+    return resolved
+
+
 def checkpoint_digest(path):
-    run = path.parent
-    check_loss(read(run / "baseline.json")["eval_loss"])
-    if any((p / "adapter_config.json").is_file() for p in path.iterdir() if p.is_dir()):
-        raise ValueError("nested PEFT adapters make resume ambiguous")
-    if any((path / name).is_symlink() or not (path / name).is_file() or not (path / name).stat().st_size for name in STATE):
-        raise ValueError("incomplete checkpoint")
-    return {**{name: sha(path / name) for name in STATE},
-            "input_contract_sha256": sha(run / "input_contract.json"),
-            "baseline_sha256": sha(run / "baseline.json")}
+    path = _checkpoint_path(path)
+    names = {p.name for p in path.iterdir()}
+    if not set(STATE) <= names <= set(STATE) | CHECKPOINT_EXTRAS | {"complete.json"}:
+        raise ValueError("incomplete checkpoint or unexpected checkpoint files")
+    baseline, baseline_sha = _checkpoint_json(path.parent / "baseline.json")
+    check_loss(baseline["eval_loss"])
+    return {**{name: sha(_checkpoint_file(path / name)) for name in sorted(names - {"complete.json"})},
+            "input_contract_sha256": sha(_checkpoint_file(path.parent / "input_contract.json")),
+            "baseline_sha256": baseline_sha}
+
+
+def verify_checkpoint(path, expected=None):
+    path = _checkpoint_path(path)
+    seal, digest = _checkpoint_json(path / "complete.json")
+    if expected is not None and digest != expected:
+        raise ValueError("checkpoint seal changed after review")
+    if seal != checkpoint_digest(path):
+        raise ValueError("checkpoint failed integrity verification")
+    state, state_digest = _checkpoint_json(path / "trainer_state.json")
+    if state_digest != seal["trainer_state.json"]:
+        raise ValueError("checkpoint state changed during verification")
+    if (type(state.get("global_step")) is not int or state["global_step"] <= 0
+            or path.name != f"checkpoint-{state['global_step']}" or type(state.get("max_steps")) is not int
+            or state["max_steps"] < state["global_step"]):
+        raise ValueError("checkpoint does not match Trainer state")
+    return state, digest
 
 
 def seal_checkpoint(path):
     """Publish a self-contained inference snapshot before a later full-state rotation."""
     seal = checkpoint_digest(path)
+    if os.path.lexists(path / "complete.json"):
+        raise FileExistsError("checkpoint is already sealed")
     if path.name != f"checkpoint-{read(path / 'trainer_state.json')['global_step']}":
         raise ValueError("checkpoint step mismatch")
+    # A seal is a commit point, not just a successful read from the page cache.
+    for member in path.iterdir():
+        sync_path(member)
+    sync_path(path)
     archive = path.parent / "adapter-archive"
     archive.mkdir(mode=0o700, exist_ok=True)
     dest = archive / path.name
@@ -247,8 +315,12 @@ def seal_checkpoint(path):
             shutil.copyfile(path / name, stage / name)
             if sha(stage / name) != seal[name]:
                 raise ValueError("changed during archive copy")
-        write_json(stage / "complete.json", {k: v for k, v in seal.items() if k not in STATE[3:]})
+            sync_path(stage / name)
+        archive_keys = (*STATE[:3], "input_contract_sha256", "baseline_sha256")
+        write_json(stage / "complete.json", {key: seal[key] for key in archive_keys})
         stage.rename(dest)
+    sync_path(archive)
+    sync_path(path.parent)
     write_json(path / "complete.json", seal)
 
 
@@ -274,31 +346,82 @@ def verify_audit(receipt, contract, train_rows, val_rows):
             raise ValueError("incomplete audit")
 
 
-def verify_resume(path, run_dir, contract):
-    if Path(path).is_symlink():
-        raise ValueError("redirected checkpoint")
-    path = Path(path).resolve()
-    if path.parent != run_dir.resolve() or not re.fullmatch("checkpoint-[0-9]+", path.name):
+def validate_resume_path(path, run_dir):
+    run = str(run_dir)
+    if (not re.fullmatch(r"models/saiga_v5_[a-z0-9_]{1,60}", run)
+            or not re.fullmatch(re.escape(run) + r"/checkpoint-[1-9][0-9]*", str(path))):
+        raise ValueError("resume requires models/<same V5 run>/checkpoint-N")
+
+
+def _validate_resume_pins(plan):
+    if any(not isinstance(plan.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", plan[key])
+           for key in RESUME_PINS):
+        raise ValueError("resume requires both reviewed checkpoint seal digests")
+
+
+def _resume_details(path, run_dir, contract, schedule_steps=None, plan=None):
+    strict = schedule_steps is not None
+    if strict:
+        validate_resume_path(path, run_dir)
+    path, run = _checkpoint_path(path, canonical=strict), _checkpoint_path(run_dir, canonical=strict)
+    if path.parent != run or not re.fullmatch(r"checkpoint-[1-9][0-9]*", path.name):
         raise ValueError("resume requires a checkpoint from the same run")
-    if read(run_dir / "input_contract.json") != contract:
+    if _checkpoint_json(run / "input_contract.json")[0] != contract:
         raise ValueError("resume inputs changed")
-    if not (run_dir / "baseline.json").is_file():
-        raise ValueError("missing baseline")
-    check_loss(read(run_dir / "baseline.json")["eval_loss"])
-    if read(path / "complete.json") != checkpoint_digest(path):
-        raise ValueError("checkpoint failed integrity verification")
-    state = read(path / "trainer_state.json")
     step = int(path.name.split("-")[-1])
-    if step <= 0 or state["global_step"] != step or state["max_steps"] <= step:
-        raise ValueError("invalid or finished checkpoint")
-    if any(int(p.name[11:]) > step for p in run_dir.glob("checkpoint-*") if p.name[11:].isdigit()):
-        raise ValueError("newer checkpoint exists; recover in an isolated copy")
+    for candidate in run.glob("checkpoint-*"):
+        match = re.fullmatch(r"checkpoint-([1-9][0-9]*)", candidate.name)
+        if match is None or int(match[1]) > step:
+            raise ValueError("newer or ambiguous checkpoint exists; recover in an isolated copy")
+    if any(os.path.lexists(run / name) for name in ("selection.json", "candidate_adapter", "candidate_adapter.partial")):
+        raise ValueError("run has final selection artifacts; do not resume")
+    state, latest_digest = verify_checkpoint(path, plan["resume_sha256"] if plan else None)
+    if state["max_steps"] <= step or (schedule_steps is not None and state["max_steps"] != schedule_steps):
+        raise ValueError("finished checkpoint or mismatched audited schedule")
+    if strict and step != schedule_steps // 2 and step % 250:
+        raise ValueError("latest checkpoint is outside the audited save schedule")
     best = state.get("best_model_checkpoint")
-    if best:
-        best = Path(best).resolve()
-        if best.parent != run_dir.resolve() or read(best / "complete.json") != checkpoint_digest(best):
-            raise ValueError("missing or damaged best checkpoint")
-    return str(path)
+    if best is None and schedule_steps is None:
+        return path, state, latest_digest, None
+    if not isinstance(best, str):
+        raise ValueError("missing best checkpoint")
+    best = _checkpoint_path(best, canonical=strict)
+    if best.parent != run or not re.fullmatch(r"checkpoint-[1-9][0-9]*", best.name):
+        raise ValueError("best checkpoint belongs to a different run")
+    best_step = int(best.name.split("-")[-1])
+    declared_best = state.get("best_global_step")
+    if best_step > step or (declared_best is not None and (type(declared_best) is not int or declared_best != best_step)):
+        raise ValueError("best checkpoint step disagrees with Trainer state")
+    if strict and best_step != schedule_steps // 2 and best_step % 250:
+        raise ValueError("best checkpoint is outside the audited save schedule")
+    best_pin = plan["resume_best_sha256"] if plan else None
+    if best == path:
+        if best_pin is not None and best_pin != latest_digest:
+            raise ValueError("best checkpoint seal changed after review")
+        best_state, best_digest = state, latest_digest
+    else:
+        best_state, best_digest = verify_checkpoint(best, best_pin)
+    if (best_state["max_steps"] != state["max_steps"]
+            or check_loss(best_state.get("best_metric")) != check_loss(state.get("best_metric"))):
+        raise ValueError("best checkpoint schedule or metric disagrees with Trainer state")
+    return path, state, latest_digest, best_digest
+
+
+def verify_resume(path, run_dir, contract):
+    return str(_resume_details(path, run_dir, contract)[0])
+
+
+def resume_proof(path, run_dir, contract, schedule_steps, plan=None):
+    if type(schedule_steps) is not int or schedule_steps < 2 or schedule_steps % 2:
+        raise ValueError("resume requires the audited two-epoch schedule")
+    if plan is not None:
+        if plan.get("resume_from") != str(path):
+            raise ValueError("resume path is not pinned in the plan")
+        _validate_resume_pins(plan)
+    checkpoint, state, latest, best = _resume_details(path, run_dir, contract, schedule_steps, plan)
+    return {"path": str(checkpoint), "step": state["global_step"], "resume_sha256": latest,
+            "resume_best_sha256": best, "best_path": str(Path(state["best_model_checkpoint"]).resolve()),
+            "best_metric": state["best_metric"]}
 
 
 def check_loss(value):

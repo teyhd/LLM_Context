@@ -1,0 +1,11 @@
+# Optional ML backend only. Match the PyTorch wheel to the host CUDA stack.
+torch==2.7.1
+transformers==5.11.0
+peft==0.19.1
+accelerate==1.14.0
+bitsandbytes==0.49.2
+datasets==5.0.0
+# Tokenizer support and the optional PEFT serialization checks.
+sentencepiece
+protobuf
+safetensors

@@ -1,0 +1,18 @@
+# Local artifacts are private even when the code is public.
+*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/shape.json
+!/backend.py
+!/builder.py
+!/compare_splits.py
+!/pipeline.py
+!/recipe.py
+!/recipe_probe.py
+!/sft_quality.py
+!/temporal_probe.py
+!/test_builder.py
+!/test_pipeline.py
+!/test_recipe_probe.py
+!/test_sft_quality.py
